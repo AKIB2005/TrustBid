@@ -8,6 +8,15 @@ export const MAX_DESCRIPTION_LENGTH = 2000;
 export const ALLOWED_IMAGE_KINDS = ["jpeg", "png", "webp"];
 export const ALLOWED_DOCUMENT_KINDS = ["jpeg", "png", "webp", "pdf"];
 
+// Standard JPEG markers allowed right after SOI (FF D8 FF xx).
+const VALID_JPEG_MARKERS = new Set([
+  0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xdb, 0xdd, 0xfe,
+  0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7,
+  0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef,
+]);
+
+const PDF_MAGIC_RE = /^%PDF-[12]\.\d/;
+
 const FILE_TYPE_RULES = {
   jpeg: {
     label: "JPEG",
@@ -43,7 +52,7 @@ export class ValidationError extends Error {
 }
 
 /**
- * Inspect buffer magic bytes to identify JPEG, PNG, WebP, or PDF files.
+ * Inspect buffer magic bytes and structural markers to identify JPEG, PNG, WebP, or PDF.
  * @param {Buffer} buffer
  * @returns {"jpeg" | "png" | "webp" | "pdf" | null}
  */
@@ -67,12 +76,13 @@ export function detectFileSignature(buffer) {
     return "png";
   }
 
-  // JPEG: FF D8 FF
+  // JPEG: FF D8 FF followed by a valid JPEG segment marker byte
   if (
-    buffer.length >= 3 &&
+    buffer.length >= 4 &&
     buffer[0] === 0xff &&
     buffer[1] === 0xd8 &&
-    buffer[2] === 0xff
+    buffer[2] === 0xff &&
+    VALID_JPEG_MARKERS.has(buffer[3])
   ) {
     return "jpeg";
   }
@@ -86,12 +96,32 @@ export function detectFileSignature(buffer) {
     return "webp";
   }
 
-  // PDF: %PDF-
-  if (buffer.length >= 5 && buffer.toString("ascii", 0, 5) === "%PDF-") {
+  // PDF: %PDF-1.x or %PDF-2.x
+  if (
+    buffer.length >= 8 &&
+    PDF_MAGIC_RE.test(buffer.subarray(0, 8).toString("ascii"))
+  ) {
     return "pdf";
   }
 
   return null;
+}
+
+/**
+ * Strip directory paths, control characters, quotes, and newlines from filenames.
+ * @param {string} rawName
+ * @returns {string}
+ */
+export function sanitizeFileName(rawName) {
+  const base = path.basename(String(rawName || "").replaceAll("\\", "/"));
+  let cleaned = "";
+  for (const ch of base) {
+    const code = ch.charCodeAt(0);
+    if (code >= 0x20 && code !== 0x7f && ch !== '"' && ch !== ";") {
+      cleaned += ch;
+    }
+  }
+  return cleaned.trim();
 }
 
 function validateTextField(rawValue, fieldName, maxLength) {
@@ -151,10 +181,8 @@ function validateFileEntry(fieldName, file, allowedKinds) {
     );
   }
 
-  const baseName = path.basename(
-    String(file.originalname || "").replaceAll("\\", "/")
-  );
-  const ext = path.extname(baseName).toLowerCase();
+  const safeName = sanitizeFileName(file.originalname);
+  const ext = path.extname(safeName).toLowerCase();
   if (!ext || !rule.extensions.includes(ext)) {
     throw new ValidationError(
       `File extension mismatch for ${fieldName}: expected ${rule.extensions.join(" or ")} for ${rule.label}`
@@ -163,7 +191,7 @@ function validateFileEntry(fieldName, file, allowedKinds) {
 
   return {
     buffer: file.buffer,
-    fileName: baseName,
+    fileName: safeName,
     contentType: declaredMime,
   };
 }
@@ -191,10 +219,9 @@ export function validateAssetUploadRequest(req) {
       throw new ValidationError(`${fileField} must be uploaded as a file`);
     }
   }
-  const fileEntries = Object.entries(files);
 
   let totalFiles = 0;
-  for (const [fieldName, entries] of fileEntries) {
+  for (const [fieldName, entries] of Object.entries(files)) {
     if (!allowedFields.has(fieldName)) {
       throw new ValidationError(`Unexpected file field: ${fieldName}`);
     }

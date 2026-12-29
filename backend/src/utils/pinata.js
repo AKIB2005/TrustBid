@@ -1,9 +1,16 @@
-import axios from "axios";
-import FormData from "form-data";
-
 const PINATA_PIN_FILE_URL = "https://api.pinata.cloud/pinning/pinFileToIPFS";
 const PINATA_PIN_JSON_URL = "https://api.pinata.cloud/pinning/pinJSONToIPFS";
+const PINATA_UNPIN_BASE_URL = "https://api.pinata.cloud/pinning/unpin";
 const DEFAULT_TIMEOUT_MS = 30000;
+
+const CID_V0_RE = /^Qm[1-9A-HJ-NP-Za-km-z]{44}$/;
+const CID_V1_RE = /^b[a-z2-7]{20,}$/i;
+const PLACEHOLDER_JWTS = new Set([
+  "your_pinata_jwt_token_here",
+  "your_pinata_jwt_here",
+  "your-pinata-jwt",
+  "replace_with_pinata_jwt",
+]);
 
 /**
  * Error raised when communicating with Pinata fails.
@@ -17,6 +24,14 @@ export class PinataError extends Error {
   }
 }
 
+export function isValidCid(cid) {
+  if (typeof cid !== "string") {
+    return false;
+  }
+  const trimmed = cid.trim();
+  return CID_V0_RE.test(trimmed) || CID_V1_RE.test(trimmed);
+}
+
 function getTimeoutMs(overrideMs) {
   const candidate = overrideMs ?? Number(process.env.PINATA_TIMEOUT_MS);
   if (Number.isFinite(candidate) && candidate > 0) {
@@ -28,10 +43,14 @@ function getTimeoutMs(overrideMs) {
 function resolveJwt(overrideJwt) {
   const raw = (overrideJwt ?? process.env.PINATA_JWT ?? "").trim();
   const token = raw.replace(/^Bearer\s+/i, "").trim();
-  if (!token) {
+  if (
+    !token ||
+    PLACEHOLDER_JWTS.has(token.toLowerCase()) ||
+    /^<.*>$/.test(token)
+  ) {
     throw new PinataError(
       "Pinata service is not configured",
-      500,
+      503,
       "PINATA_NOT_CONFIGURED"
     );
   }
@@ -47,11 +66,12 @@ function scrubSecrets(text, jwt) {
 }
 
 function extractIpfsHash(data) {
-  if (data && typeof data.IpfsHash === "string" && data.IpfsHash.trim()) {
-    return data.IpfsHash.trim();
+  const cid = typeof data?.IpfsHash === "string" ? data.IpfsHash.trim() : "";
+  if (cid && isValidCid(cid)) {
+    return cid;
   }
   throw new PinataError(
-    "Pinata returned an invalid response without a CID",
+    "Pinata returned an invalid response without a valid CID",
     502,
     "PINATA_INVALID_RESPONSE"
   );
@@ -74,53 +94,76 @@ function extractUpstreamReason(data) {
   return "";
 }
 
-function toPinataError(error, jwt = "") {
-  if (error instanceof PinataError) {
-    return error;
+async function parseErrorBody(response) {
+  const text = await response.text().catch(() => "");
+  if (!text) {
+    return null;
   }
-
-  const errorCode = error?.code || "";
-  if (
-    errorCode === "ECONNABORTED" ||
-    errorCode === "ETIMEDOUT" ||
-    errorCode === "ERR_CANCELED" ||
-    error?.name === "CanceledError" ||
-    /timeout/i.test(error?.message || "")
-  ) {
-    return new PinataError("Pinata request timed out", 504, "PINATA_TIMEOUT");
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { message: text };
   }
+}
 
-  if (error?.response) {
-    const { status, data } = error.response;
-    if (status === 401 || status === 403) {
-      return new PinataError(
-        "Pinata authentication failed",
-        502,
-        "PINATA_AUTH_FAILED"
-      );
-    }
-
-    const reason = scrubSecrets(extractUpstreamReason(data), jwt);
-    const detail = reason ? `: ${reason}` : ` (HTTP ${status})`;
+function classifyUpstreamStatus(status, data, jwt) {
+  if (status === 401 || status === 403) {
     return new PinataError(
-      `Pinata upload failed${detail}`,
+      "Pinata authentication failed",
       502,
-      "PINATA_UPSTREAM_ERROR"
+      "PINATA_AUTH_FAILED"
     );
   }
-
+  if (status === 429) {
+    return new PinataError(
+      "Pinata rate limit exceeded, please retry later",
+      503,
+      "PINATA_RATE_LIMITED"
+    );
+  }
+  const reason = scrubSecrets(extractUpstreamReason(data), jwt);
+  const detail = reason ? `: ${reason}` : ` (HTTP ${status})`;
   return new PinataError(
-    "Unable to reach Pinata IPFS service",
+    `Pinata upload failed${detail}`,
     502,
-    "PINATA_NETWORK_ERROR"
+    "PINATA_UPSTREAM_ERROR"
   );
 }
 
+async function fetchWithTimeout(fetchFn, url, init, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let response;
+  try {
+    response = await fetchFn(url, {
+      ...init,
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (error instanceof PinataError) {
+      throw error;
+    }
+    if (error?.name === "AbortError" || error?.name === "TimeoutError") {
+      throw new PinataError("Pinata request timed out", 504, "PINATA_TIMEOUT");
+    }
+    throw new PinataError(
+      "Unable to reach Pinata IPFS service",
+      502,
+      "PINATA_NETWORK_ERROR"
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+
+  return response;
+}
+
 /**
- * Pin a file buffer to IPFS via Pinata.
+ * Pin a file buffer to IPFS via Pinata using Node native fetch and FormData.
  * @param {Buffer} buffer
  * @param {string} fileName
- * @param {{ httpClient?: typeof axios, jwt?: string, timeoutMs?: number, contentType?: string }} [options]
+ * @param {{ fetchFn?: typeof fetch, jwt?: string, timeoutMs?: number, contentType?: string }} [options]
  * @returns {Promise<string>} IPFS CID
  */
 export async function pinFileToIPFS(buffer, fileName, options = {}) {
@@ -142,35 +185,49 @@ export async function pinFileToIPFS(buffer, fileName, options = {}) {
   }
 
   const jwt = resolveJwt(options.jwt);
-  const httpClient = options.httpClient || axios;
-  const timeout = getTimeoutMs(options.timeoutMs);
+  const fetchFn = options.fetchFn || globalThis.fetch;
+  const timeoutMs = getTimeoutMs(options.timeoutMs);
 
   const formData = new FormData();
-  formData.append("file", buffer, {
-    filename: safeName,
-    contentType: options.contentType || "application/octet-stream",
+  const blob = new Blob([buffer], {
+    type: options.contentType || "application/octet-stream",
   });
+  formData.append("file", blob, safeName);
 
-  try {
-    const response = await httpClient.post(PINATA_PIN_FILE_URL, formData, {
-      headers: {
-        ...formData.getHeaders(),
-        Authorization: `Bearer ${jwt}`,
-      },
-      timeout,
-      maxBodyLength: Infinity,
-      maxContentLength: Infinity,
-    });
-    return extractIpfsHash(response?.data);
-  } catch (error) {
-    throw toPinataError(error, jwt);
+  const response = await fetchWithTimeout(
+    fetchFn,
+    PINATA_PIN_FILE_URL,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${jwt}` },
+      body: formData,
+    },
+    timeoutMs
+  );
+
+  if (!response.ok) {
+    const errBody = await parseErrorBody(response);
+    throw classifyUpstreamStatus(response.status, errBody, jwt);
   }
+
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    throw new PinataError(
+      "Pinata returned malformed JSON response",
+      502,
+      "PINATA_INVALID_RESPONSE"
+    );
+  }
+
+  return extractIpfsHash(data);
 }
 
 /**
  * Pin a JSON payload to IPFS via Pinata.
  * @param {Record<string, unknown>} jsonBody
- * @param {{ httpClient?: typeof axios, jwt?: string, timeoutMs?: number }} [options]
+ * @param {{ fetchFn?: typeof fetch, jwt?: string, timeoutMs?: number }} [options]
  * @returns {Promise<string>} IPFS CID
  */
 export async function pinJSONToIPFS(jsonBody, options = {}) {
@@ -183,19 +240,70 @@ export async function pinJSONToIPFS(jsonBody, options = {}) {
   }
 
   const jwt = resolveJwt(options.jwt);
-  const httpClient = options.httpClient || axios;
-  const timeout = getTimeoutMs(options.timeoutMs);
+  const fetchFn = options.fetchFn || globalThis.fetch;
+  const timeoutMs = getTimeoutMs(options.timeoutMs);
 
-  try {
-    const response = await httpClient.post(PINATA_PIN_JSON_URL, jsonBody, {
+  const response = await fetchWithTimeout(
+    fetchFn,
+    PINATA_PIN_JSON_URL,
+    {
+      method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${jwt}`,
       },
-      timeout,
-    });
-    return extractIpfsHash(response?.data);
-  } catch (error) {
-    throw toPinataError(error, jwt);
+      body: JSON.stringify(jsonBody),
+    },
+    timeoutMs
+  );
+
+  if (!response.ok) {
+    const errBody = await parseErrorBody(response);
+    throw classifyUpstreamStatus(response.status, errBody, jwt);
+  }
+
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    throw new PinataError(
+      "Pinata returned malformed JSON response",
+      502,
+      "PINATA_INVALID_RESPONSE"
+    );
+  }
+
+  return extractIpfsHash(data);
+}
+
+/**
+ * Unpin an existing CID from Pinata for orphan cleanup on partial failure.
+ * @param {string} cid
+ * @param {{ fetchFn?: typeof fetch, jwt?: string, timeoutMs?: number }} [options]
+ * @returns {Promise<void>}
+ */
+export async function unpinFromIPFS(cid, options = {}) {
+  if (!isValidCid(cid)) {
+    throw new PinataError("Invalid IPFS CID for unpinning", 400, "INVALID_CID");
+  }
+
+  const jwt = resolveJwt(options.jwt);
+  const fetchFn = options.fetchFn || globalThis.fetch;
+  const timeoutMs = getTimeoutMs(options.timeoutMs);
+
+  const response = await fetchWithTimeout(
+    fetchFn,
+    `${PINATA_UNPIN_BASE_URL}/${encodeURIComponent(cid.trim())}`,
+    {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${jwt}` },
+    },
+    timeoutMs
+  );
+
+  // Treat 404 as already absent during best-effort rollback.
+  if (!response.ok && response.status !== 404) {
+    const errBody = await parseErrorBody(response);
+    throw classifyUpstreamStatus(response.status, errBody, jwt);
   }
 }

@@ -12,6 +12,8 @@ const MULTER_ERROR_MESSAGES = {
   LIMIT_FILE_COUNT: `A maximum of ${MAX_FILES_COUNT} files can be uploaded per request`,
   LIMIT_FIELD_VALUE: "A form text field exceeds the maximum allowed size",
   LIMIT_FIELD_COUNT: "Too many form fields in request",
+  LIMIT_FIELD_KEY: "Form field name exceeds maximum allowed length",
+  LIMIT_PART_COUNT: "Too many multipart parts in request",
 };
 
 /**
@@ -25,8 +27,9 @@ export function createIpfsRouter(controller = uploadAssetBundle) {
     limits: {
       fileSize: MAX_FILE_SIZE_BYTES,
       files: MAX_FILES_COUNT,
-      fieldSize: 64 * 1024,
+      fieldSize: 16 * 1024,
       fields: 10,
+      parts: 15,
     },
   });
 

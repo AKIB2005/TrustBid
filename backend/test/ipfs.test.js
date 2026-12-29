@@ -7,15 +7,28 @@ import { createIpfsRouter } from "../src/routes/ipfsRoutes.js";
 import {
   detectFileSignature,
   MAX_FILE_SIZE_BYTES,
+  sanitizeFileName,
 } from "../src/utils/fileValidation.js";
-import { pinFileToIPFS, pinJSONToIPFS } from "../src/utils/pinata.js";
+import {
+  isValidCid,
+  pinFileToIPFS,
+  pinJSONToIPFS,
+  unpinFromIPFS,
+} from "../src/utils/pinata.js";
 
 const PNG_HEADER = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
 ]);
 const JPEG_HEADER = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+const JPEG_EXIF_HEADER = Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x10]);
 const WEBP_HEADER = Buffer.from("RIFF\x24\x00\x00\x00WEBPVP8 ", "latin1");
 const PDF_HEADER = Buffer.from("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n", "ascii");
+
+const VALID_CID_1 = "QmY8Si59q4vT9R6M1dN8W7pQ2zL5aK9cB3xF4hJ6vM2eR1";
+const VALID_CID_2 = "QmZ9Tj61r5wU2S7N2eP9X8qR3aM6bL3dC4yG5iK7wN3fS2";
+const VALID_CID_3 = "QmA1Uk71s6xV1T8P3fP4Y9rS4bN7cM1eD5zH6jL8xP4gT3";
+const VALID_CID_META = "QmB2Vk82t7yW2U9P4gQ1Z3sT5cP8dN2fE6aJ7kM9yP5hU4";
+const VALID_CID_V1 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
 
 function createTestServer(pinDeps) {
   const app = express();
@@ -46,80 +59,128 @@ async function withServer(app, fn) {
   }
 }
 
-describe("detectFileSignature", () => {
-  test("detects valid JPEG, PNG, WebP, and PDF magic bytes", () => {
+function mockFetchJson(status, payload) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+describe("fileValidation helpers", () => {
+  test("detects valid JPEG (JFIF/EXIF), PNG, WebP, and PDF magic bytes", () => {
     assert.equal(detectFileSignature(JPEG_HEADER), "jpeg");
+    assert.equal(detectFileSignature(JPEG_EXIF_HEADER), "jpeg");
     assert.equal(detectFileSignature(PNG_HEADER), "png");
     assert.equal(detectFileSignature(WEBP_HEADER), "webp");
     assert.equal(detectFileSignature(PDF_HEADER), "pdf");
+    assert.equal(detectFileSignature(Buffer.from("%PDF-2.0\n")), "pdf");
   });
 
-  test("rejects spoofed RIFF, EXE, plain text, and empty buffers", () => {
+  test("rejects spoofed RIFF, invalid JPEG marker, malformed PDF, EXE, text, and empty buffers", () => {
     assert.equal(detectFileSignature(Buffer.from("RIFF\x24\x00\x00\x00WAVE")), null);
+    assert.equal(detectFileSignature(Buffer.from([0xff, 0xd8, 0xff, 0x00, 0x01])), null);
+    assert.equal(detectFileSignature(Buffer.from("%PDF-bad")), null);
     assert.equal(detectFileSignature(Buffer.from("MZ\x90\x00fake-exe")), null);
     assert.equal(detectFileSignature(Buffer.from("hello world")), null);
     assert.equal(detectFileSignature(Buffer.alloc(0)), null);
   });
+
+  test("sanitizeFileName strips path traversal, control chars, quotes, and semicolons", () => {
+    assert.equal(sanitizeFileName("../../etc/watch.png"), "watch.png");
+    assert.equal(sanitizeFileName("..\\nested\\cert.pdf"), "cert.pdf");
+    assert.equal(
+      sanitizeFileName('bad\r\n"quoted";file\x00name.jpg'),
+      "badquotedfilename.jpg"
+    );
+  });
 });
 
 describe("pinata helpers", () => {
-  test("pinFileToIPFS and pinJSONToIPFS send Bearer JWT and return IpfsHash", async () => {
+  test("isValidCid accepts valid CIDv0 and CIDv1 and rejects invalid strings", () => {
+    assert.equal(isValidCid(VALID_CID_1), true);
+    assert.equal(isValidCid(VALID_CID_V1), true);
+    assert.equal(isValidCid("../etc/passwd"), false);
+    assert.equal(isValidCid("QmShort"), false);
+    assert.equal(isValidCid(""), false);
+  });
+
+  test("pinFileToIPFS and pinJSONToIPFS use native fetch with Bearer JWT and return valid CID", async () => {
     const calls = [];
-    const mockHttp = {
-      async post(url, payload, config) {
-        calls.push({ url, payload, config });
-        return { data: { IpfsHash: "QmMockCid123" } };
-      },
-    };
+    async function mockFetch(url, init) {
+      calls.push({ url, init });
+      const cid = url.includes("pinFileToIPFS") ? VALID_CID_1 : VALID_CID_V1;
+      return mockFetchJson(200, { IpfsHash: cid });
+    }
 
     const fileCid = await pinFileToIPFS(PNG_HEADER, "photo.png", {
-      httpClient: mockHttp,
+      fetchFn: mockFetch,
       jwt: "secret-test-jwt",
       timeoutMs: 5000,
+      contentType: "image/png",
     });
     const jsonCid = await pinJSONToIPFS(
       { name: "Watch", description: "Vintage" },
-      { httpClient: mockHttp, jwt: "secret-test-jwt", timeoutMs: 5000 }
+      { fetchFn: mockFetch, jwt: "secret-test-jwt", timeoutMs: 5000 }
     );
 
-    assert.equal(fileCid, "QmMockCid123");
-    assert.equal(jsonCid, "QmMockCid123");
+    assert.equal(fileCid, VALID_CID_1);
+    assert.equal(jsonCid, VALID_CID_V1);
     assert.equal(calls.length, 2);
-    assert.equal(
-      calls[0].config.headers.Authorization,
-      "Bearer secret-test-jwt"
-    );
-    assert.equal(calls[1].config.timeout, 5000);
+    assert.equal(calls[0].init.headers.Authorization, "Bearer secret-test-jwt");
+    assert.ok(calls[0].init.body instanceof FormData);
+    assert.equal(calls[1].init.headers["Content-Type"], "application/json");
+    assert.ok(calls[0].init.signal instanceof AbortSignal);
   });
 
-  test("maps missing JWT, upstream 401, secret-echo 500, and timeouts safely without leaking JWT", async () => {
+  test("pinFileToIPFS and pinJSONToIPFS reject empty buffers, blank filenames, and non-object JSON", async () => {
+    await assert.rejects(
+      () => pinFileToIPFS(Buffer.alloc(0), "a.png", { jwt: "tok" }),
+      (err) => err.statusCode === 400
+    );
+    await assert.rejects(
+      () => pinFileToIPFS(PNG_HEADER, "   ", { jwt: "tok" }),
+      (err) => err.statusCode === 400
+    );
+    await assert.rejects(
+      () => pinJSONToIPFS(["not", "object"], { jwt: "tok" }),
+      (err) => err.statusCode === 400
+    );
+  });
+
+  test("rejects missing or .env.example placeholder PINATA_JWT with 503", async () => {
     const savedJwt = process.env.PINATA_JWT;
-    delete process.env.PINATA_JWT;
     try {
+      delete process.env.PINATA_JWT;
       await assert.rejects(
-        () => pinJSONToIPFS({ a: 1 }, { httpClient: { post: async () => ({}) } }),
-        (err) => err.statusCode === 500
+        () => pinJSONToIPFS({ a: 1 }, { fetchFn: async () => mockFetchJson(200, {}) }),
+        (err) => err.statusCode === 503 && err.code === "PINATA_NOT_CONFIGURED"
+      );
+
+      process.env.PINATA_JWT = "your_pinata_jwt_token_here";
+      await assert.rejects(
+        () => pinFileToIPFS(PNG_HEADER, "a.png", { fetchFn: async () => mockFetchJson(200, {}) }),
+        (err) => err.statusCode === 503 && err.code === "PINATA_NOT_CONFIGURED"
       );
     } finally {
       if (savedJwt !== undefined) {
         process.env.PINATA_JWT = savedJwt;
+      } else {
+        delete process.env.PINATA_JWT;
       }
     }
+  });
 
+  test("maps upstream 401, 429, secret-echo 500, invalid CID, network error, and timeout cleanly without leaking JWT", async () => {
     const secret = "super-secret-jwt-value";
+
+    // 401 unauthorized
     await assert.rejects(
       () =>
         pinJSONToIPFS(
           { a: 1 },
           {
             jwt: secret,
-            httpClient: {
-              async post() {
-                const err = new Error("Request failed with status code 401");
-                err.response = { status: 401, data: { error: "Unauthorized" } };
-                throw err;
-              },
-            },
+            fetchFn: async () => mockFetchJson(401, { error: "Unauthorized" }),
           }
         ),
       (err) =>
@@ -128,20 +189,28 @@ describe("pinata helpers", () => {
         !err.message.includes(secret)
     );
 
+    // 429 rate limited
+    await assert.rejects(
+      () =>
+        pinJSONToIPFS(
+          { a: 1 },
+          {
+            jwt: secret,
+            fetchFn: async () => mockFetchJson(429, { error: "Too many requests" }),
+          }
+        ),
+      (err) => err.statusCode === 503 && err.code === "PINATA_RATE_LIMITED"
+    );
+
+    // 500 upstream secret scrub
     await assert.rejects(
       () =>
         pinFileToIPFS(PNG_HEADER, "a.png", {
           jwt: secret,
-          httpClient: {
-            async post() {
-              const err = new Error("Upstream error");
-              err.response = {
-                status: 500,
-                data: { error: `Bad token ${secret} / Bearer abc.def.ghi` },
-              };
-              throw err;
-            },
-          },
+          fetchFn: async () =>
+            mockFetchJson(500, {
+              error: `Bad token ${secret} / Bearer abc.def.ghi`,
+            }),
         }),
       (err) =>
         err.statusCode === 502 &&
@@ -149,19 +218,104 @@ describe("pinata helpers", () => {
         !err.message.includes("abc.def.ghi")
     );
 
+    // Invalid / malformed CID returned from Pinata
+    await assert.rejects(
+      () =>
+        pinJSONToIPFS(
+          { a: 1 },
+          {
+            jwt: secret,
+            fetchFn: async () => mockFetchJson(200, { IpfsHash: "../bad-cid" }),
+          }
+        ),
+      (err) => err.statusCode === 502 && err.code === "PINATA_INVALID_RESPONSE"
+    );
+
+    // Network failure
     await assert.rejects(
       () =>
         pinFileToIPFS(PNG_HEADER, "a.png", {
           jwt: secret,
-          httpClient: {
-            async post() {
-              const err = new Error("timeout of 5000ms exceeded");
-              err.code = "ECONNABORTED";
-              throw err;
-            },
+          fetchFn: async () => {
+            throw new TypeError("fetch failed");
           },
         }),
-      (err) => err.statusCode === 504 && !err.message.includes(secret)
+      (err) => err.statusCode === 502 && err.code === "PINATA_NETWORK_ERROR"
+    );
+
+    // AbortController timeout
+    await assert.rejects(
+      () =>
+        pinFileToIPFS(PNG_HEADER, "a.png", {
+          jwt: secret,
+          timeoutMs: 15,
+          fetchFn: (_url, init) =>
+            new Promise((_resolve, reject) => {
+              init.signal.addEventListener("abort", () => {
+                const abortErr = new Error("The operation was aborted");
+                abortErr.name = "AbortError";
+                reject(abortErr);
+              });
+            }),
+        }),
+      (err) =>
+        err.statusCode === 504 &&
+        err.code === "PINATA_TIMEOUT" &&
+        !err.message.includes(secret)
+    );
+  });
+
+  test("unpinFromIPFS validates CID, sends DELETE, and treats 404 as non-fatal", async () => {
+    await assert.rejects(
+      () => unpinFromIPFS("invalid-cid", { jwt: "tok" }),
+      (err) => err.statusCode === 400 && err.code === "INVALID_CID"
+    );
+
+    const calls = [];
+    await unpinFromIPFS(VALID_CID_1, {
+      jwt: "secret-tok",
+      fetchFn: async (url, init) => {
+        calls.push({ url, init });
+        return new Response(null, { status: 200 });
+      },
+    });
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].url.endsWith(`/pinning/unpin/${VALID_CID_1}`));
+    assert.equal(calls[0].init.method, "DELETE");
+
+    // 404 is treated as already unpinned during cleanup
+    await unpinFromIPFS(VALID_CID_2, {
+      jwt: "secret-tok",
+      fetchFn: async () => new Response(null, { status: 404 }),
+    });
+  });
+
+  test("strips accidental Bearer prefix from PINATA_JWT and rejects malformed JSON body", async () => {
+    let seenAuth = "";
+    const cid = await pinJSONToIPFS(
+      { ok: true },
+      {
+        jwt: "Bearer my-clean-token",
+        fetchFn: async (_url, init) => {
+          seenAuth = init.headers.Authorization;
+          return mockFetchJson(200, { IpfsHash: VALID_CID_1 });
+        },
+      }
+    );
+    assert.equal(cid, VALID_CID_1);
+    assert.equal(seenAuth, "Bearer my-clean-token");
+
+    await assert.rejects(
+      () =>
+        pinFileToIPFS(PNG_HEADER, "a.png", {
+          jwt: "tok",
+          fetchFn: async () =>
+            new Response("not-json", {
+              status: 200,
+              headers: { "Content-Type": "text/plain" },
+            }),
+        }),
+      (err) => err.statusCode === 502 && err.code === "PINATA_INVALID_RESPONSE"
     );
   });
 });
@@ -179,7 +333,7 @@ describe("POST /api/v1/ipfs/upload", () => {
     delete process.env.NODE_ENV;
   });
 
-  test("server.js mounts /api/v1/ipfs/upload and rejects invalid requests with 400 (not 404)", async () => {
+  test("server.js mounts /api/v1/ipfs/upload and rejects non-multipart requests with 400 (not 404)", async () => {
     await withServer(appFromServer, async (baseUrl) => {
       const res = await fetch(`${baseUrl}/api/v1/ipfs/upload`, {
         method: "POST",
@@ -192,17 +346,25 @@ describe("POST /api/v1/ipfs/upload", () => {
     });
   });
 
-  test("uploads all 3 files and pins ERC-721 metadata JSON", async () => {
+  test("uploads all 3 files and pins ERC-721 metadata JSON with 201 Created", async () => {
     const pinnedFiles = [];
     let pinnedMetadata = null;
+    const unpinned = [];
     const app = createTestServer({
       async pinFileToIPFS(buffer, fileName) {
         pinnedFiles.push({ fileName, size: buffer.length });
-        return `QmFile_${fileName}`;
+        return {
+          "watch.png": VALID_CID_1,
+          "cert.pdf": VALID_CID_2,
+          "report.webp": VALID_CID_3,
+        }[fileName];
       },
       async pinJSONToIPFS(metadata) {
         pinnedMetadata = metadata;
-        return "QmMetadataBundle";
+        return VALID_CID_META;
+      },
+      async unpinFromIPFS(cid) {
+        unpinned.push(cid);
       },
     });
 
@@ -226,33 +388,34 @@ describe("POST /api/v1/ipfs/upload", () => {
         method: "POST",
         body: form,
       });
-      assert.equal(res.status, 200);
+      assert.equal(res.status, 201);
       const body = await res.json();
       assert.deepEqual(body, {
         status: "success",
-        metadataCID: "QmMetadataBundle",
-        metadataURI: "ipfs://QmMetadataBundle",
+        metadataCID: VALID_CID_META,
+        metadataURI: `ipfs://${VALID_CID_META}`,
       });
       assert.deepEqual(pinnedMetadata, {
         name: "Rolex Submariner 1968",
         description: "Authenticated vintage timepiece.",
-        image: "ipfs://QmFile_watch.png",
-        certificate: "ipfs://QmFile_cert.pdf",
-        inspectionReport: "ipfs://QmFile_report.webp",
+        image: `ipfs://${VALID_CID_1}`,
+        certificate: `ipfs://${VALID_CID_2}`,
+        inspectionReport: `ipfs://${VALID_CID_3}`,
       });
       assert.equal(pinnedFiles.length, 3);
+      assert.deepEqual(unpinned, []);
     });
   });
 
   test("allows image-only upload and sets optional documents to null", async () => {
     let pinnedMetadata = null;
     const app = createTestServer({
-      async pinFileToIPFS(_buffer, fileName) {
-        return `Qm_${fileName}`;
+      async pinFileToIPFS() {
+        return VALID_CID_1;
       },
       async pinJSONToIPFS(metadata) {
         pinnedMetadata = metadata;
-        return "QmImageOnly";
+        return VALID_CID_META;
       },
     });
 
@@ -266,11 +429,11 @@ describe("POST /api/v1/ipfs/upload", () => {
         method: "POST",
         body: form,
       });
-      assert.equal(res.status, 200);
+      assert.equal(res.status, 201);
       assert.deepEqual(pinnedMetadata, {
         name: "A".repeat(100),
         description: "B".repeat(2000),
-        image: "ipfs://Qm_asset.jpg",
+        image: `ipfs://${VALID_CID_1}`,
         certificate: null,
         inspectionReport: null,
       });
@@ -282,11 +445,11 @@ describe("POST /api/v1/ipfs/upload", () => {
     const app = createTestServer({
       async pinFileToIPFS() {
         pinCalls += 1;
-        return "QmNever";
+        return VALID_CID_1;
       },
       async pinJSONToIPFS() {
         pinCalls += 1;
-        return "QmNever";
+        return VALID_CID_META;
       },
     });
 
@@ -346,16 +509,15 @@ describe("POST /api/v1/ipfs/upload", () => {
     const app = createTestServer({
       async pinFileToIPFS() {
         pinCalls += 1;
-        return "QmNever";
+        return VALID_CID_1;
       },
       async pinJSONToIPFS() {
         pinCalls += 1;
-        return "QmNever";
+        return VALID_CID_META;
       },
     });
 
     await withServer(app, async (baseUrl) => {
-      // 1. 0-byte empty file
       const emptyForm = new FormData();
       emptyForm.append("name", "Item");
       emptyForm.append("description", "Empty file");
@@ -365,7 +527,6 @@ describe("POST /api/v1/ipfs/upload", () => {
         400
       );
 
-      // 2. Oversized > 5 MB file
       const bigForm = new FormData();
       bigForm.append("name", "Item");
       bigForm.append("description", "Too big");
@@ -379,7 +540,6 @@ describe("POST /api/v1/ipfs/upload", () => {
         400
       );
 
-      // 3. Spoofed EXE renamed to .png with image/png MIME
       const spoofForm = new FormData();
       spoofForm.append("name", "Item");
       spoofForm.append("description", "Spoofed");
@@ -393,7 +553,6 @@ describe("POST /api/v1/ipfs/upload", () => {
         400
       );
 
-      // 4. PDF sent in image field
       const pdfImageForm = new FormData();
       pdfImageForm.append("name", "Item");
       pdfImageForm.append("description", "PDF in image");
@@ -407,7 +566,6 @@ describe("POST /api/v1/ipfs/upload", () => {
         400
       );
 
-      // 5. Duplicate image field (>1 file for image)
       const dupForm = new FormData();
       dupForm.append("name", "Item");
       dupForm.append("description", "Duplicate image");
@@ -418,7 +576,6 @@ describe("POST /api/v1/ipfs/upload", () => {
         400
       );
 
-      // 6. Unexpected file field
       const extraForm = new FormData();
       extraForm.append("name", "Item");
       extraForm.append("description", "Extra field");
@@ -433,7 +590,6 @@ describe("POST /api/v1/ipfs/upload", () => {
         400
       );
 
-      // 7. Cross-type spoof: JPEG bytes disguised as PNG with image/png MIME
       const crossSpoof = new FormData();
       crossSpoof.append("name", "Item");
       crossSpoof.append("description", "JPEG disguised as PNG");
@@ -447,7 +603,6 @@ describe("POST /api/v1/ipfs/upload", () => {
         400
       );
 
-      // 8. Text sent instead of file for optional document field
       const textDocForm = new FormData();
       textDocForm.append("name", "Item");
       textDocForm.append("description", "Text in certificate");
@@ -458,7 +613,6 @@ describe("POST /api/v1/ipfs/upload", () => {
         400
       );
 
-      // 9. Malformed multipart header without boundary
       const badBoundaryRes = await fetch(`${baseUrl}/api/v1/ipfs/upload`, {
         method: "POST",
         headers: { "Content-Type": "multipart/form-data" },
@@ -470,17 +624,17 @@ describe("POST /api/v1/ipfs/upload", () => {
     });
   });
 
-  test("accepts exact 5 MB file, uppercase extension, and single optional inspectionReport", async () => {
+  test("accepts exact 5 MB file, sanitized filename, uppercase extension, and single optional inspectionReport", async () => {
     let pinnedMetadata = null;
     const pinnedNames = [];
     const app = createTestServer({
       async pinFileToIPFS(_buffer, fileName) {
         pinnedNames.push(fileName);
-        return `Qm_${fileName}`;
+        return fileName.endsWith(".PNG") ? VALID_CID_1 : VALID_CID_2;
       },
       async pinJSONToIPFS(metadata) {
         pinnedMetadata = metadata;
-        return "QmExactLimit";
+        return VALID_CID_META;
       },
     });
 
@@ -507,35 +661,40 @@ describe("POST /api/v1/ipfs/upload", () => {
         method: "POST",
         body: form,
       });
-      assert.equal(res.status, 200);
+      assert.equal(res.status, 201);
       assert.deepEqual(pinnedNames, ["Photo.PNG", "report.PDF"]);
       assert.deepEqual(pinnedMetadata, {
         name: "Exact 5MB Asset",
         description: "Tests exact size boundary and sanitized name.",
-        image: "ipfs://Qm_Photo.PNG",
+        image: `ipfs://${VALID_CID_1}`,
         certificate: null,
-        inspectionReport: "ipfs://Qm_report.PDF",
+        inspectionReport: `ipfs://${VALID_CID_2}`,
       });
     });
   });
 
-  test("fails cleanly when Pinata metadata pinning fails after file upload", async () => {
+  test("rolls back all pinned file CIDs when metadata JSON pinning fails", async () => {
+    const unpinned = [];
     const app = createTestServer({
-      async pinFileToIPFS() {
-        return "QmPartialImage";
+      async pinFileToIPFS(_buffer, fileName) {
+        return fileName === "watch.png" ? VALID_CID_1 : VALID_CID_2;
       },
       async pinJSONToIPFS() {
         const err = new Error("Pinata request timed out");
         err.statusCode = 504;
         throw err;
       },
+      async unpinFromIPFS(cid) {
+        unpinned.push(cid);
+      },
     });
 
     await withServer(app, async (baseUrl) => {
       const form = new FormData();
       form.append("name", "Watch");
-      form.append("description", "Timeout test");
+      form.append("description", "Timeout rollback test");
       form.append("image", new Blob([PNG_HEADER], { type: "image/png" }), "watch.png");
+      form.append("certificate", new Blob([PDF_HEADER], { type: "application/pdf" }), "cert.pdf");
 
       const res = await fetch(`${baseUrl}/api/v1/ipfs/upload`, {
         method: "POST",
@@ -545,6 +704,154 @@ describe("POST /api/v1/ipfs/upload", () => {
       const body = await res.json();
       assert.equal(body.status, "error");
       assert.equal(body.message, "Pinata request timed out");
+      assert.deepEqual(unpinned.sort(), [VALID_CID_1, VALID_CID_2].sort());
     });
+  });
+
+  test("rolls back resolved parallel file CIDs when another file fails and ignores unpin errors", async () => {
+    const unpinned = [];
+    const app = createTestServer({
+      async pinFileToIPFS(_buffer, fileName) {
+        if (fileName === "cert.pdf") {
+          const err = new Error("Upstream Pinata failure");
+          err.statusCode = 502;
+          throw err;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return VALID_CID_1;
+      },
+      async unpinFromIPFS(cid) {
+        unpinned.push(cid);
+        throw new Error("Simulated unpin failure should not mask original error");
+      },
+    });
+
+    await withServer(app, async (baseUrl) => {
+      const form = new FormData();
+      form.append("name", "Watch");
+      form.append("description", "Parallel rollback test");
+      form.append("image", new Blob([PNG_HEADER], { type: "image/png" }), "watch.png");
+      form.append("certificate", new Blob([PDF_HEADER], { type: "application/pdf" }), "cert.pdf");
+
+      const res = await fetch(`${baseUrl}/api/v1/ipfs/upload`, {
+        method: "POST",
+        body: form,
+      });
+      assert.equal(res.status, 502);
+      const body = await res.json();
+      assert.equal(body.message, "Upstream Pinata failure");
+      assert.deepEqual(unpinned, [VALID_CID_1]);
+    });
+  });
+
+  test("rejects spoofed optional documents and MIME/extension mismatches with 400", async () => {
+    let pinCalls = 0;
+    const app = createTestServer({
+      async pinFileToIPFS() {
+        pinCalls += 1;
+        return VALID_CID_1;
+      },
+      async pinJSONToIPFS() {
+        pinCalls += 1;
+        return VALID_CID_META;
+      },
+    });
+
+    await withServer(app, async (baseUrl) => {
+      // Spoofed ZIP bytes inside certificate.pdf
+      const badCert = new FormData();
+      badCert.append("name", "Watch");
+      badCert.append("description", "Spoofed optional cert");
+      badCert.append("image", new Blob([PNG_HEADER], { type: "image/png" }), "watch.png");
+      badCert.append(
+        "certificate",
+        new Blob([Buffer.from("PK\x03\x04fake-zip")], { type: "application/pdf" }),
+        "cert.pdf"
+      );
+      assert.equal(
+        (await fetch(`${baseUrl}/api/v1/ipfs/upload`, { method: "POST", body: badCert })).status,
+        400
+      );
+
+      // Valid PDF bytes uploaded with .png extension in inspectionReport
+      const badExt = new FormData();
+      badExt.append("name", "Watch");
+      badExt.append("description", "Extension mismatch in report");
+      badExt.append("image", new Blob([PNG_HEADER], { type: "image/png" }), "watch.png");
+      badExt.append(
+        "inspectionReport",
+        new Blob([PDF_HEADER], { type: "application/pdf" }),
+        "report.png"
+      );
+      assert.equal(
+        (await fetch(`${baseUrl}/api/v1/ipfs/upload`, { method: "POST", body: badExt })).status,
+        400
+      );
+
+      assert.equal(pinCalls, 0);
+    });
+  });
+
+  test("rejects multipart field count and oversized text field limits with 400", async () => {
+    let pinCalls = 0;
+    const app = createTestServer({
+      async pinFileToIPFS() {
+        pinCalls += 1;
+        return VALID_CID_1;
+      },
+    });
+
+    await withServer(app, async (baseUrl) => {
+      // >10 non-file text fields hits Multer LIMIT_FIELD_COUNT -> 400
+      const manyFields = new FormData();
+      manyFields.append("name", "Watch");
+      manyFields.append("description", "Too many text fields");
+      manyFields.append("image", new Blob([PNG_HEADER], { type: "image/png" }), "watch.png");
+      for (let i = 0; i < 10; i += 1) {
+        manyFields.append(`extra_${i}`, "val");
+      }
+      assert.equal(
+        (await fetch(`${baseUrl}/api/v1/ipfs/upload`, { method: "POST", body: manyFields })).status,
+        400
+      );
+
+      // >16 KB single text field hits Multer LIMIT_FIELD_VALUE -> 400
+      const giantField = new FormData();
+      giantField.append("name", "Watch");
+      giantField.append("description", "X".repeat(20 * 1024));
+      giantField.append("image", new Blob([PNG_HEADER], { type: "image/png" }), "watch.png");
+      assert.equal(
+        (await fetch(`${baseUrl}/api/v1/ipfs/upload`, { method: "POST", body: giantField })).status,
+        400
+      );
+
+      assert.equal(pinCalls, 0);
+    });
+  });
+
+  test("live server returns safe 503 when PINATA_JWT is missing without exposing secrets", async () => {
+    const savedJwt = process.env.PINATA_JWT;
+    delete process.env.PINATA_JWT;
+    try {
+      await withServer(appFromServer, async (baseUrl) => {
+        const form = new FormData();
+        form.append("name", "Watch");
+        form.append("description", "Missing JWT check");
+        form.append("image", new Blob([PNG_HEADER], { type: "image/png" }), "watch.png");
+
+        const res = await fetch(`${baseUrl}/api/v1/ipfs/upload`, {
+          method: "POST",
+          body: form,
+        });
+        assert.equal(res.status, 503);
+        const body = await res.json();
+        assert.equal(body.status, "error");
+        assert.equal(body.message, "Pinata service is not configured");
+      });
+    } finally {
+      if (savedJwt !== undefined) {
+        process.env.PINATA_JWT = savedJwt;
+      }
+    }
   });
 });
