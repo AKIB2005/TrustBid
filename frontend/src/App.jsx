@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { BrowserRouter, Route, Routes } from "react-router-dom";
+import { Web3Provider } from "./context/Web3Context";
 import Navbar from "./components/Navbar";
 import HomePage from "./pages/HomePage";
 import CreateAuctionPage from "./pages/CreateAuctionPage";
@@ -28,7 +29,8 @@ export default function App() {
   }
 
   return (
-    <BrowserRouter>
+    <Web3Provider>
+      <BrowserRouter>
       <title>TrustBid | Auction Marketplace</title>
       <style>{shellStyles}</style>
       <style>{`:root { color-scheme: ${theme}; }`}</style>
@@ -43,7 +45,8 @@ export default function App() {
           <Route path="*" element={<NotFoundPage />} />
         </Routes>
       </main>
-    </BrowserRouter>
+      </BrowserRouter>
+    </Web3Provider>
   );
 }
 
