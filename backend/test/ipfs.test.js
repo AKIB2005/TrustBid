@@ -29,8 +29,10 @@ const VALID_CID_2 = "Qmdn5StHBkkpLU5YkUkexFDTX5qUvzaF2aHbVz2hopJ17r";
 const VALID_CID_3 = "QmbDS2quFkebxjfHrPq6ECb4F3HiskzAEixcm7bsu5xGt7";
 const VALID_CID_META = "QmPcR73ERFjqb58fVaxqSPSJyDVdk8Rwvv2W2PSPgRbNf9";
 const VALID_CID_V1 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+const VALID_CID_V1_UPPER = "BAFYBEIGDYRZT5SFP7UDM7HU76UH7Y26NF3EFUYLQABF3OCLGTQY55FBZDI";
 const REGEX_SPOOF_CID_V0 = "QmA1Uk71s6xV1T8P3fP4Y9rS4bN7cM1eD5zH6jL8xP4gT3";
 const REGEX_SPOOF_CID_V1 = "baaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const REGEX_SPOOF_CID_V1_UPPER = "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 function createTestServer(pinDeps) {
   const app = express();
@@ -98,19 +100,29 @@ describe("fileValidation helpers", () => {
 });
 
 describe("pinata helpers", () => {
-  test("isValidCid accepts valid CIDv0 and CIDv1 and rejects malformed or regex-spoofed CIDs", () => {
+  test("isValidCid accepts valid CIDv0, lowercase/uppercase Base32 CIDv1 and rejects malformed or regex-spoofed CIDs", () => {
     assert.equal(isValidCid(VALID_CID_1), true);
     assert.equal(isValidCid(VALID_CID_2), true);
     assert.equal(isValidCid(VALID_CID_3), true);
     assert.equal(isValidCid(VALID_CID_META), true);
     assert.equal(isValidCid(VALID_CID_V1), true);
+    assert.equal(isValidCid(VALID_CID_V1_UPPER), true);
     assert.equal(isValidCid(REGEX_SPOOF_CID_V0), false);
     assert.equal(isValidCid(REGEX_SPOOF_CID_V1), false);
+    assert.equal(isValidCid(REGEX_SPOOF_CID_V1_UPPER), false);
     assert.equal(isValidCid("../etc/passwd"), false);
     assert.equal(isValidCid("QmShort"), false);
     assert.equal(isValidCid(""), false);
     assert.equal(isValidCid(null), false);
     assert.equal(isValidCid(12345), false);
+  });
+
+  test("accepts valid uppercase Base32 CIDv1 returned by Pinata", async () => {
+    const cid = await pinFileToIPFS(PNG_HEADER, "watch.png", {
+      jwt: "tok",
+      fetchFn: async () => mockFetchJson(200, { IpfsHash: VALID_CID_V1_UPPER }),
+    });
+    assert.equal(cid, VALID_CID_V1_UPPER);
   });
 
   test("times out when response body reading stalls after headers are received", async () => {
@@ -830,6 +842,7 @@ describe("POST /api/v1/ipfs/upload", () => {
 
   test("failed upload with an identical previously pinned file leaves existing asset unaffected", async () => {
     const existingPins = new Set();
+    const unpinned = [];
     let failNextMetadata = false;
     const app = createTestServer({
       async pinFileToIPFS() {
@@ -844,6 +857,10 @@ describe("POST /api/v1/ipfs/upload", () => {
         }
         existingPins.add(VALID_CID_META);
         return VALID_CID_META;
+      },
+      async unpinFromIPFS(cid) {
+        unpinned.push(cid);
+        existingPins.delete(cid);
       },
     });
 
@@ -872,6 +889,7 @@ describe("POST /api/v1/ipfs/upload", () => {
         body: secondForm,
       });
       assert.equal(secondRes.status, 502);
+      assert.deepEqual(unpinned, []);
       assert.equal(existingPins.has(VALID_CID_1), true);
       assert.equal(existingPins.has(VALID_CID_META), true);
     });

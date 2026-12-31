@@ -1,5 +1,8 @@
 import { CID } from "multiformats/cid";
+import { base32, base32upper } from "multiformats/bases/base32";
+import { base58btc } from "multiformats/bases/base58";
 
+const CID_DECODER = base32.decoder.or(base32upper.decoder).or(base58btc.decoder);
 const PINATA_PIN_FILE_URL = "https://api.pinata.cloud/pinning/pinFileToIPFS";
 const PINATA_PIN_JSON_URL = "https://api.pinata.cloud/pinning/pinJSONToIPFS";
 const PINATA_UNPIN_BASE_URL = "https://api.pinata.cloud/pinning/unpin";
@@ -33,7 +36,7 @@ export function isValidCid(cid) {
     return false;
   }
   try {
-    CID.parse(trimmed);
+    CID.parse(trimmed, CID_DECODER);
     return true;
   } catch {
     return false;
