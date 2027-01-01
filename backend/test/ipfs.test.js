@@ -24,11 +24,15 @@ const JPEG_EXIF_HEADER = Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x10]);
 const WEBP_HEADER = Buffer.from("RIFF\x24\x00\x00\x00WEBPVP8 ", "latin1");
 const PDF_HEADER = Buffer.from("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n", "ascii");
 
-const VALID_CID_1 = "QmY8Si59q4vT9R6M1dN8W7pQ2zL5aK9cB3xF4hJ6vM2eR1";
-const VALID_CID_2 = "QmZ9Tj61r5wU2S7N2eP9X8qR3aM6bL3dC4yG5iK7wN3fS2";
-const VALID_CID_3 = "QmA1Uk71s6xV1T8P3fP4Y9rS4bN7cM1eD5zH6jL8xP4gT3";
-const VALID_CID_META = "QmB2Vk82t7yW2U9P4gQ1Z3sT5cP8dN2fE6aJ7kM9yP5hU4";
+const VALID_CID_1 = "QmPYAnGkq1HKViTxe8Eq8b7vR5mB9jifMt3Wzd8EyjgJmN";
+const VALID_CID_2 = "Qmdn5StHBkkpLU5YkUkexFDTX5qUvzaF2aHbVz2hopJ17r";
+const VALID_CID_3 = "QmbDS2quFkebxjfHrPq6ECb4F3HiskzAEixcm7bsu5xGt7";
+const VALID_CID_META = "QmPcR73ERFjqb58fVaxqSPSJyDVdk8Rwvv2W2PSPgRbNf9";
 const VALID_CID_V1 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+const VALID_CID_V1_UPPER = "BAFYBEIGDYRZT5SFP7UDM7HU76UH7Y26NF3EFUYLQABF3OCLGTQY55FBZDI";
+const REGEX_SPOOF_CID_V0 = "QmA1Uk71s6xV1T8P3fP4Y9rS4bN7cM1eD5zH6jL8xP4gT3";
+const REGEX_SPOOF_CID_V1 = "baaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const REGEX_SPOOF_CID_V1_UPPER = "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 function createTestServer(pinDeps) {
   const app = express();
@@ -96,12 +100,89 @@ describe("fileValidation helpers", () => {
 });
 
 describe("pinata helpers", () => {
-  test("isValidCid accepts valid CIDv0 and CIDv1 and rejects invalid strings", () => {
+  test("isValidCid accepts valid CIDv0, lowercase/uppercase Base32 CIDv1 and rejects malformed or regex-spoofed CIDs", () => {
     assert.equal(isValidCid(VALID_CID_1), true);
+    assert.equal(isValidCid(VALID_CID_2), true);
+    assert.equal(isValidCid(VALID_CID_3), true);
+    assert.equal(isValidCid(VALID_CID_META), true);
     assert.equal(isValidCid(VALID_CID_V1), true);
+    assert.equal(isValidCid(VALID_CID_V1_UPPER), true);
+    assert.equal(isValidCid(REGEX_SPOOF_CID_V0), false);
+    assert.equal(isValidCid(REGEX_SPOOF_CID_V1), false);
+    assert.equal(isValidCid(REGEX_SPOOF_CID_V1_UPPER), false);
     assert.equal(isValidCid("../etc/passwd"), false);
     assert.equal(isValidCid("QmShort"), false);
     assert.equal(isValidCid(""), false);
+    assert.equal(isValidCid(null), false);
+    assert.equal(isValidCid(12345), false);
+  });
+
+  test("accepts valid uppercase Base32 CIDv1 returned by Pinata", async () => {
+    const cid = await pinFileToIPFS(PNG_HEADER, "watch.png", {
+      jwt: "tok",
+      fetchFn: async () => mockFetchJson(200, { IpfsHash: VALID_CID_V1_UPPER }),
+    });
+    assert.equal(cid, VALID_CID_V1_UPPER);
+  });
+
+  test("times out when response body reading stalls after headers are received", async () => {
+    // Delayed JSON response body on 200 OK
+    await assert.rejects(async () => {
+      await pinFileToIPFS(PNG_HEADER, "slow-body.png", {
+        jwt: "secret-test-jwt",
+        timeoutMs: 25,
+        fetchFn: async () => ({
+          ok: true,
+          status: 200,
+          json: () =>
+            new Promise((resolve) => {
+              setTimeout(() => resolve({ IpfsHash: VALID_CID_1 }), 200);
+            }),
+        }),
+      });
+    }, (err) => err.statusCode === 504 && err.code === "PINATA_TIMEOUT");
+
+    // Delayed error response body on 500
+    await assert.rejects(async () => {
+      await pinJSONToIPFS(
+        { name: "Watch" },
+        {
+          jwt: "secret-test-jwt",
+          timeoutMs: 25,
+          fetchFn: async () => ({
+            ok: false,
+            status: 500,
+            text: () =>
+              new Promise((resolve) => {
+                setTimeout(() => resolve("slow error body"), 200);
+              }),
+          }),
+        }
+      );
+    }, (err) => err.statusCode === 504 && err.code === "PINATA_TIMEOUT");
+  });
+
+  test("rejects regex-matching but structurally invalid CIDs returned by Pinata", async () => {
+    await assert.rejects(
+      () =>
+        pinFileToIPFS(PNG_HEADER, "watch.png", {
+          jwt: "tok",
+          fetchFn: async () => mockFetchJson(200, { IpfsHash: REGEX_SPOOF_CID_V0 }),
+        }),
+      (err) => err.statusCode === 502 && err.code === "PINATA_INVALID_RESPONSE"
+    );
+
+    await assert.rejects(
+      () =>
+        pinJSONToIPFS(
+          { name: "Watch" },
+          {
+            jwt: "tok",
+            fetchFn: async () => mockFetchJson(200, { IpfsHash: REGEX_SPOOF_CID_V1 }),
+          }
+        ),
+      (err) => err.statusCode === 502 && err.code === "PINATA_INVALID_RESPONSE"
+    );
   });
 
   test("pinFileToIPFS and pinJSONToIPFS use native fetch with Bearer JWT and return valid CID", async () => {
@@ -673,11 +754,14 @@ describe("POST /api/v1/ipfs/upload", () => {
     });
   });
 
-  test("rolls back all pinned file CIDs when metadata JSON pinning fails", async () => {
+  test("does not unpin previously uploaded files when metadata JSON pinning fails", async () => {
+    const activePins = new Set([VALID_CID_1]);
     const unpinned = [];
     const app = createTestServer({
       async pinFileToIPFS(_buffer, fileName) {
-        return fileName === "watch.png" ? VALID_CID_1 : VALID_CID_2;
+        const cid = fileName === "watch.png" ? VALID_CID_1 : VALID_CID_2;
+        activePins.add(cid);
+        return cid;
       },
       async pinJSONToIPFS() {
         const err = new Error("Pinata request timed out");
@@ -686,13 +770,14 @@ describe("POST /api/v1/ipfs/upload", () => {
       },
       async unpinFromIPFS(cid) {
         unpinned.push(cid);
+        activePins.delete(cid);
       },
     });
 
     await withServer(app, async (baseUrl) => {
       const form = new FormData();
       form.append("name", "Watch");
-      form.append("description", "Timeout rollback test");
+      form.append("description", "Metadata failure should not unpin files");
       form.append("image", new Blob([PNG_HEADER], { type: "image/png" }), "watch.png");
       form.append("certificate", new Blob([PDF_HEADER], { type: "application/pdf" }), "cert.pdf");
 
@@ -704,12 +789,16 @@ describe("POST /api/v1/ipfs/upload", () => {
       const body = await res.json();
       assert.equal(body.status, "error");
       assert.equal(body.message, "Pinata request timed out");
-      assert.deepEqual(unpinned.sort(), [VALID_CID_1, VALID_CID_2].sort());
+      assert.deepEqual(unpinned, []);
+      assert.equal(activePins.has(VALID_CID_1), true);
+      assert.equal(activePins.has(VALID_CID_2), true);
     });
   });
 
-  test("rolls back resolved parallel file CIDs when another file fails and ignores unpin errors", async () => {
+  test("does not unpin resolved parallel files or pin metadata when one file upload fails", async () => {
+    const activePins = new Set([VALID_CID_1]);
     const unpinned = [];
+    let metadataPinCalled = false;
     const app = createTestServer({
       async pinFileToIPFS(_buffer, fileName) {
         if (fileName === "cert.pdf") {
@@ -718,18 +807,23 @@ describe("POST /api/v1/ipfs/upload", () => {
           throw err;
         }
         await new Promise((resolve) => setTimeout(resolve, 25));
+        activePins.add(VALID_CID_1);
         return VALID_CID_1;
+      },
+      async pinJSONToIPFS() {
+        metadataPinCalled = true;
+        return VALID_CID_META;
       },
       async unpinFromIPFS(cid) {
         unpinned.push(cid);
-        throw new Error("Simulated unpin failure should not mask original error");
+        activePins.delete(cid);
       },
     });
 
     await withServer(app, async (baseUrl) => {
       const form = new FormData();
       form.append("name", "Watch");
-      form.append("description", "Parallel rollback test");
+      form.append("description", "Partial parallel failure test");
       form.append("image", new Blob([PNG_HEADER], { type: "image/png" }), "watch.png");
       form.append("certificate", new Blob([PDF_HEADER], { type: "application/pdf" }), "cert.pdf");
 
@@ -740,7 +834,64 @@ describe("POST /api/v1/ipfs/upload", () => {
       assert.equal(res.status, 502);
       const body = await res.json();
       assert.equal(body.message, "Upstream Pinata failure");
-      assert.deepEqual(unpinned, [VALID_CID_1]);
+      assert.equal(metadataPinCalled, false);
+      assert.deepEqual(unpinned, []);
+      assert.equal(activePins.has(VALID_CID_1), true);
+    });
+  });
+
+  test("failed upload with an identical previously pinned file leaves existing asset unaffected", async () => {
+    const existingPins = new Set();
+    const unpinned = [];
+    let failNextMetadata = false;
+    const app = createTestServer({
+      async pinFileToIPFS() {
+        existingPins.add(VALID_CID_1);
+        return VALID_CID_1;
+      },
+      async pinJSONToIPFS() {
+        if (failNextMetadata) {
+          const err = new Error("Metadata pinning failed");
+          err.statusCode = 502;
+          throw err;
+        }
+        existingPins.add(VALID_CID_META);
+        return VALID_CID_META;
+      },
+      async unpinFromIPFS(cid) {
+        unpinned.push(cid);
+        existingPins.delete(cid);
+      },
+    });
+
+    await withServer(app, async (baseUrl) => {
+      // First upload succeeds and pins VALID_CID_1 + VALID_CID_META
+      const firstForm = new FormData();
+      firstForm.append("name", "First Watch");
+      firstForm.append("description", "Original listing");
+      firstForm.append("image", new Blob([PNG_HEADER], { type: "image/png" }), "watch.png");
+      const firstRes = await fetch(`${baseUrl}/api/v1/ipfs/upload`, {
+        method: "POST",
+        body: firstForm,
+      });
+      assert.equal(firstRes.status, 201);
+      assert.equal(existingPins.has(VALID_CID_1), true);
+      assert.equal(existingPins.has(VALID_CID_META), true);
+
+      // Second upload uses identical image bytes (same CID) and fails on metadata
+      failNextMetadata = true;
+      const secondForm = new FormData();
+      secondForm.append("name", "Second Watch");
+      secondForm.append("description", "Duplicate image, failing metadata");
+      secondForm.append("image", new Blob([PNG_HEADER], { type: "image/png" }), "watch.png");
+      const secondRes = await fetch(`${baseUrl}/api/v1/ipfs/upload`, {
+        method: "POST",
+        body: secondForm,
+      });
+      assert.equal(secondRes.status, 502);
+      assert.deepEqual(unpinned, []);
+      assert.equal(existingPins.has(VALID_CID_1), true);
+      assert.equal(existingPins.has(VALID_CID_META), true);
     });
   });
 

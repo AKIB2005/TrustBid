@@ -2,47 +2,33 @@ import { validateAssetUploadRequest } from "../utils/fileValidation.js";
 import {
   pinFileToIPFS as defaultPinFileToIPFS,
   pinJSONToIPFS as defaultPinJSONToIPFS,
-  unpinFromIPFS as defaultUnpinFromIPFS,
 } from "../utils/pinata.js";
 
 /**
  * Create an Express handler for uploading asset files and ERC-721 metadata to IPFS.
- * Tracks every pinned CID and rolls back partial pins if a later step fails.
+ * Uploads files in parallel and only pins metadata after all file uploads succeed.
+ * Failed uploads intentionally do not unpin CIDs, because IPFS is content-addressed
+ * and unpinning could remove files still referenced by previously uploaded assets.
  */
 export function createUploadAssetBundle({
   pinFileToIPFS = defaultPinFileToIPFS,
   pinJSONToIPFS = defaultPinJSONToIPFS,
-  unpinFromIPFS = defaultUnpinFromIPFS,
 } = {}) {
-  async function rollbackPins(cids) {
-    if (!cids.length) {
-      return;
-    }
-    // Best-effort cleanup so partial failures do not leave orphan files on Pinata.
-    await Promise.allSettled(
-      cids.map((cid) => Promise.resolve().then(() => unpinFromIPFS(cid)))
-    );
-  }
-
   return async function uploadAssetBundle(req, res, next) {
-    const pinnedCids = [];
-
     async function pinOptionalFile(entry) {
       if (!entry) {
         return null;
       }
-      const cid = await pinFileToIPFS(entry.buffer, entry.fileName, {
+      return pinFileToIPFS(entry.buffer, entry.fileName, {
         contentType: entry.contentType,
       });
-      pinnedCids.push(cid);
-      return cid;
     }
 
     try {
       const { name, description, image, certificate, inspectionReport } =
         validateAssetUploadRequest(req);
 
-      // Settle all parallel uploads so every resolved CID is captured for rollback if one rejects.
+      // Run file uploads in parallel and wait for all to settle before proceeding.
       const settled = await Promise.allSettled([
         pinOptionalFile(image),
         pinOptionalFile(certificate),
@@ -76,7 +62,6 @@ export function createUploadAssetBundle({
         metadataURI: `ipfs://${metadataCID}`,
       });
     } catch (error) {
-      await rollbackPins(pinnedCids);
       return next(error);
     }
   };
